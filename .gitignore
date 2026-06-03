@@ -1,0 +1,46 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches and test output
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.test_deps/
+.coverage
+htmlcov/
+
+# Packaging and build artifacts
+build/
+dist/
+*.egg-info/
+*.egg
+
+# Editors and operating system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local scientific data and generated outputs
+*.ptu
+*.lif
+*.tif
+*.tiff
+*.avi
+*.mp4
+exports/
+results/
+test_data/
+example_data/
+roi_traces.csv
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak

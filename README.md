@@ -1,0 +1,139 @@
+# Calcium FLIM Imager
+
+Calcium FLIM Imager is a Python 3.11+ napari GUI for beta-stage analysis of calcium imaging movies from iPSC-derived cardiomyocytes stained with Oregon Green Bapta-1 AM.
+
+The current goal is practical image loading, visualisation, ROI drawing, fluorescence trace extraction, repeat-window averaging, beat-rate analysis, plotting, threshold preview, and CSV export. It is intentionally not a complete FLIM analysis package yet.
+
+## Beta Status
+
+This project is at `0.1.0-beta`. It is ready for early testing on small datasets and synthetic examples, but the file-loading and ROI workflows should still be treated as beta software. Please keep independent copies of your microscopy data and check exported traces against known examples before using the results for analysis decisions.
+
+## Supported Inputs
+
+- Single TIFF files containing a time stack.
+- Folders of sequential TIFF files, sorted naturally by filename.
+- AVI movies loaded through `imageio`.
+
+All loaded image data is converted internally to a NumPy array with shape `(T, Y, X)`.
+
+## Not Yet Supported
+
+- PicoQuant PTU parsing.
+- FLIM lifetime fitting.
+- Full Leica LIF workflows.
+- Automatic use of threshold masks as analysis ROIs.
+
+## Installation
+
+Create and activate a virtual environment with Python 3.11 or newer.
+
+Windows PowerShell:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+```
+
+macOS or Linux:
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+```
+
+## Launch
+
+```bash
+calcium-flim-imager
+```
+
+## Basic Workflow
+
+1. Click **Load image stack** and choose a TIFF stack, an AVI file, or a folder of sequential TIFF images.
+2. Set the frame interval in milliseconds. The default is `20 ms`.
+3. Draw one or more cell ROIs in the `ROIs` Shapes layer.
+4. Optionally draw one background region in the `Background ROI` Shapes layer.
+5. Optionally use the projection and threshold controls to preview a mean projection, max projection, or selected frame. Threshold masks are displayed in the `Threshold mask` layer and are not used as ROIs automatically.
+6. Optionally click **Experimental: Create ROIs from mask** to create rectangular ROIs from connected components in the current threshold mask.
+7. Click **Extract ROI traces**.
+8. Use the plot selector to view raw mean intensity, background-corrected intensity, or dF/F0.
+9. Click **Save Plot** to export the current plot as PNG.
+10. Click **Export traces to CSV** to save the extracted traces.
+
+The exported trace CSV includes one row per frame per ROI, with columns such as `frame`, `time_s`, `roi_id`, `mean_intensity`, `area_pixels`, and `dff`. When a background ROI is used, `background_mean` and `background_corrected_mean` are also included.
+
+## Repeat Averaging And Beat Rate
+
+After extracting ROI traces, use the repeat-analysis controls in the dock widget:
+
+1. Set **Repeat window** to the repeat duration, such as `5.0 s`.
+2. Choose the signal to analyse: raw mean intensity, background-corrected intensity, or dF/F0.
+3. Click **Create repeat average** to split each ROI trace into repeated windows and plot individual repeats overlaid with the mean calcium transient.
+4. Click **Detect peaks / beat rate** to mark detected peaks and troughs on the original trace and calculate beat-rate summaries.
+5. Export repeat traces, average curves, and beat-rate summaries with the dedicated CSV buttons.
+
+For example, a 100-second recording at 200 fps with a 5-second repeat window produces 20 repeat windows per ROI when partial final windows are dropped.
+
+## Data Privacy And Repository Hygiene
+
+Do not commit raw microscopy data to GitHub. Files such as `*.ptu`, `*.lif`, `*.tif`, `*.tiff`, `*.avi`, and `*.mp4` are ignored by `.gitignore`, along with local output folders such as `exports/`, `results/`, `test_data/`, and `example_data/`.
+
+## Developer Notes
+
+The common image-loading API is:
+
+```python
+from calcium_flim_imager.loading import load_image
+
+data, metadata = load_image("movie.tif")
+```
+
+The DataFrame-based ROI extraction API is:
+
+```python
+from calcium_flim_imager.roi import extract_traces
+
+traces = extract_traces(
+    data,
+    rois,
+    frame_interval_ms=20.0,
+    background_roi=None,
+    f0_method="percentile",
+)
+```
+
+The repeat-window analysis API is:
+
+```python
+from calcium_flim_imager.analysis.repeat_analysis import (
+    average_repeats,
+    chunk_trace_windows,
+    detect_calcium_events,
+    summarise_beat_rate,
+)
+
+repeat_df = chunk_trace_windows(traces, window_s=5.0, signal_column="dff")
+average_df = average_repeats(repeat_df)
+events_df = detect_calcium_events(traces, signal_column="dff")
+beat_rate_df = summarise_beat_rate(events_df)
+```
+
+Run tests with:
+
+```bash
+pytest
+```
+
+The project is split into small modules so that future Leica LIF and PicoQuant PTU support can be added without changing the ROI extraction layer:
+
+- `calcium_flim_imager.loading`: TIFF, TIFF-folder, and AVI loading.
+- `calcium_flim_imager.roi`: ROI masks and fluorescence trace extraction.
+- `calcium_flim_imager.export`: CSV export.
+- `calcium_flim_imager.plotting`: Matplotlib trace plotting.
+- `calcium_flim_imager.thresholding`: projection, threshold preview, and connected-component helpers.
+- `calcium_flim_imager.analysis.repeat_analysis`: repeat-window averaging and beat-rate analysis.
+- `calcium_flim_imager.gui`: napari dock widget.
