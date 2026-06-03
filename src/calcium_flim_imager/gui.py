@@ -9,6 +9,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QDoubleSpinBox,
@@ -16,6 +17,7 @@ from qtpy.QtWidgets import (
     QLabel,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -23,6 +25,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from calcium_flim_imager.backends import resolve_backend
 from calcium_flim_imager.export import (
     export_average_repeat_curve_csv,
     export_beat_rate_summary_csv,
@@ -30,6 +33,7 @@ from calcium_flim_imager.export import (
     export_trace_dataframe_csv,
 )
 from calcium_flim_imager.loading import load_image
+from calcium_flim_imager.perf import performance_enabled, set_performance_logging
 from calcium_flim_imager.analysis.repeat_analysis import (
     average_repeats,
     chunk_trace_windows,
@@ -43,7 +47,13 @@ from calcium_flim_imager.plotting import (
     plot_trace_dataframe,
 )
 from calcium_flim_imager.roi import extract_traces
+from calcium_flim_imager.roi_labels import roi_label_data
 from calcium_flim_imager.thresholding import component_rectangles, make_projection, threshold_image
+
+try:
+    from napari.qt.threading import thread_worker
+except Exception:  # pragma: no cover - only used when napari is unavailable
+    thread_worker = None
 
 
 class CalciumFlimDock(QWidget):
@@ -58,6 +68,8 @@ class CalciumFlimDock(QWidget):
         self.projection_layer = None
         self.threshold_layer = None
         self.roi_layer = None
+        self.roi_label_layer = None
+        self._roi_label_source_layer = None
         self.background_roi_layer = None
         self.current_projection: np.ndarray | None = None
         self.current_threshold_mask: np.ndarray | None = None
@@ -67,6 +79,8 @@ class CalciumFlimDock(QWidget):
         self.events_dataframe = None
         self.beat_rate_summary_dataframe = None
         self.current_plot_column: str | None = None
+        self._workers = []
+        self._busy_count = 0
         self.figure = Figure(figsize=(4, 3))
         self.plot_axes = self.figure.add_subplot(111)
 
@@ -83,6 +97,25 @@ class CalciumFlimDock(QWidget):
         load_menu.addAction("Load TIFF folder...", self._choose_tiff_folder)
         self.load_button.setMenu(load_menu)
         layout.addWidget(self.load_button)
+
+        performance_row = QHBoxLayout()
+        self.performance_logging = QCheckBox("Performance logging")
+        self.performance_logging.setChecked(performance_enabled())
+        self.performance_logging.toggled.connect(set_performance_logging)
+        performance_row.addWidget(self.performance_logging)
+        self.lazy_tiff_folders = QCheckBox("Lazy TIFF folders")
+        self.lazy_tiff_folders.setToolTip("Uses optional Dask lazy loading for TIFF folders when Dask is installed.")
+        performance_row.addWidget(self.lazy_tiff_folders)
+        layout.addLayout(performance_row)
+
+        backend_row = QHBoxLayout()
+        backend_row.addWidget(QLabel("Backend"))
+        self.backend_selector = QComboBox()
+        self.backend_selector.addItem("Auto (NumPy)", "auto")
+        self.backend_selector.addItem("NumPy", "numpy")
+        self.backend_selector.addItem("CuPy GPU (experimental)", "cupy")
+        backend_row.addWidget(self.backend_selector)
+        layout.addLayout(backend_row)
 
         frame_row = QHBoxLayout()
         frame_row.addWidget(QLabel("Frame interval"))
@@ -140,6 +173,11 @@ class CalciumFlimDock(QWidget):
         self.component_min_area.setRange(1, 1_000_000)
         self.component_min_area.setValue(5)
         component_row.addWidget(self.component_min_area)
+        component_row.addWidget(QLabel("ROIs"))
+        self.component_roi_count = QSpinBox()
+        self.component_roi_count.setRange(1, 1_000_000)
+        self.component_roi_count.setValue(1)
+        component_row.addWidget(self.component_roi_count)
         layout.addLayout(component_row)
 
         self.create_rois_button = QPushButton("Experimental: Create ROIs from mask")
@@ -199,6 +237,17 @@ class CalciumFlimDock(QWidget):
         plot_row.addWidget(self.plot_metric)
         layout.addLayout(plot_row)
 
+        downsample_row = QHBoxLayout()
+        self.downsample_plot_display = QCheckBox("Downsample display")
+        self.downsample_plot_display.setChecked(True)
+        downsample_row.addWidget(self.downsample_plot_display)
+        self.plot_max_points = QSpinBox()
+        self.plot_max_points.setRange(100, 10_000_000)
+        self.plot_max_points.setValue(5000)
+        self.plot_max_points.setSuffix(" points")
+        downsample_row.addWidget(self.plot_max_points)
+        layout.addLayout(downsample_row)
+
         self.plot_button = QPushButton("Plot traces")
         self.plot_button.clicked.connect(self._plot_traces)
         layout.addWidget(self.plot_button)
@@ -218,6 +267,10 @@ class CalciumFlimDock(QWidget):
         self.status_label = QLabel("Load an image stack to begin.")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
         layout.addStretch()
         self.setLayout(layout)
 
@@ -237,8 +290,21 @@ class CalciumFlimDock(QWidget):
             self._load_path(Path(path))
 
     def _load_path(self, path: Path) -> None:
+        lazy = self.lazy_tiff_folders.isChecked()
+
+        def load_task():
+            return load_image(path, lazy=lazy)
+
+        self._run_background(
+            f"Loading {path.name}",
+            load_task,
+            lambda result: self._apply_loaded_image(path, result),
+            error_title="Could not load image stack",
+        )
+
+    def _apply_loaded_image(self, path: Path, result) -> None:
         try:
-            stack, metadata = load_image(path)
+            stack, metadata = result
         except Exception as exc:
             self._show_error("Could not load image stack", exc)
             return
@@ -264,9 +330,12 @@ class CalciumFlimDock(QWidget):
         self._ensure_roi_layer()
         self._ensure_background_roi_layer()
         self.viewer.layers.selection.active = self.roi_layer
+        lazy_text = " lazily" if metadata.get("lazy") else ""
+        fallback_text = f" {metadata['lazy_fallback']}" if metadata.get("lazy_fallback") else ""
         self.status_label.setText(
-            f"Loaded {path.name} with {metadata['loader_type']}: "
+            f"Loaded {path.name}{lazy_text} with {metadata['loader_type']}: "
             f"{stack.shape[0]} frames, {stack.shape[1]} x {stack.shape[2]} pixels."
+            f"{fallback_text}"
         )
 
     def _projection_controls_changed(self, *_args) -> None:
@@ -283,32 +352,87 @@ class CalciumFlimDock(QWidget):
         self._update_threshold_value_label()
 
     def _show_projection(self) -> None:
-        projection = self._get_current_projection(show_message=True)
-        if projection is None:
+        if self.image_stack is None:
+            self._show_message("Load an image stack before using threshold tools.")
             return
 
+        if self.current_projection is not None:
+            self._display_projection(self.current_projection)
+            return
+
+        mode = self.projection_mode.currentData()
+        frame_index = self.projection_frame.value()
+        backend = self._backend_for_operation()
+
+        def projection_task():
+            return make_projection(
+                self.image_stack,
+                mode=mode,
+                frame_index=frame_index,
+                backend=backend,
+            )
+
+        self._run_background(
+            f"Creating {self.projection_mode.currentText().lower()}",
+            projection_task,
+            self._projection_ready,
+            error_title="Could not create projection",
+        )
+
+    def _projection_ready(self, projection: np.ndarray) -> None:
+        self.current_projection = projection
+        self._display_projection(projection)
+
+    def _display_projection(self, projection: np.ndarray) -> None:
         if not self._layer_is_present(self.projection_layer):
             self.projection_layer = self.viewer.add_image(projection, name="Threshold projection")
         else:
             self.projection_layer.data = projection
             self.projection_layer.visible = True
 
+        self._update_threshold_value_label()
         self.status_label.setText(f"Showing {self.projection_mode.currentText().lower()}.")
 
     def _preview_threshold_mask(self) -> None:
-        projection = self._get_current_projection(show_message=True)
-        if projection is None:
+        if self.image_stack is None:
+            self._show_message("Load an image stack before using threshold tools.")
             return
 
         method = self.threshold_method.currentData()
-        manual_value = self._manual_threshold_value(projection)
+        mode = self.projection_mode.currentData()
+        frame_index = self.projection_frame.value()
+        slider_fraction = self.manual_threshold_slider.value() / self.manual_threshold_slider.maximum()
+        backend = self._backend_for_operation()
+        existing_projection = self.current_projection
 
-        try:
-            mask, threshold_value = threshold_image(projection, method=method, manual_value=manual_value)
-        except Exception as exc:
-            self._show_error("Could not create threshold mask", exc)
-            return
+        def threshold_task():
+            projection = existing_projection
+            if projection is None:
+                projection = make_projection(
+                    self.image_stack,
+                    mode=mode,
+                    frame_index=frame_index,
+                    backend=backend,
+                )
+            manual_value = _manual_threshold_value_for_projection(projection, slider_fraction)
+            mask, threshold_value = threshold_image(
+                projection,
+                method=method,
+                manual_value=manual_value,
+                backend=backend,
+            )
+            return projection, mask, threshold_value
 
+        self._run_background(
+            "Creating threshold mask",
+            threshold_task,
+            self._threshold_mask_ready,
+            error_title="Could not create threshold mask",
+        )
+
+    def _threshold_mask_ready(self, result) -> None:
+        projection, mask, threshold_value = result
+        self.current_projection = projection
         self.current_threshold_mask = mask
         self.threshold_value_label.setText(f"Threshold value: {threshold_value:.6g}")
 
@@ -332,6 +456,7 @@ class CalciumFlimDock(QWidget):
             rectangles = component_rectangles(
                 self.current_threshold_mask,
                 min_area=self.component_min_area.value(),
+                max_components=self.component_roi_count.value(),
             )
         except Exception as exc:
             self._show_error("Could not create ROIs from mask", exc)
@@ -344,6 +469,7 @@ class CalciumFlimDock(QWidget):
         self._ensure_roi_layer()
         for rectangle in rectangles:
             self.roi_layer.add(rectangle, shape_type="rectangle")
+        self._update_roi_labels()
         self.viewer.layers.selection.active = self.roi_layer
         self.status_label.setText(
             f"Experimental: created {len(rectangles)} rectangular ROI(s) from the threshold mask."
@@ -360,6 +486,7 @@ class CalciumFlimDock(QWidget):
                     self.image_stack,
                     mode=self.projection_mode.currentData(),
                     frame_index=self.projection_frame.value(),
+                    backend=self._backend_for_operation(),
                 )
             except Exception as exc:
                 self._show_error("Could not create projection", exc)
@@ -368,29 +495,19 @@ class CalciumFlimDock(QWidget):
         return self.current_projection
 
     def _manual_threshold_value(self, projection: np.ndarray) -> float:
-        finite_values = projection[np.isfinite(projection)]
-        if finite_values.size == 0:
-            return 0.0
-
-        min_value = float(finite_values.min())
-        max_value = float(finite_values.max())
-        if np.isclose(min_value, max_value):
-            return min_value
-
         fraction = self.manual_threshold_slider.value() / self.manual_threshold_slider.maximum()
-        return min_value + fraction * (max_value - min_value)
+        return _manual_threshold_value_for_projection(projection, fraction)
 
     def _update_threshold_value_label(self) -> None:
         if self.image_stack is None:
             self.threshold_value_label.setText("Threshold value: n/a")
             return
 
-        projection = self._get_current_projection(show_message=False)
-        if projection is None:
-            self.threshold_value_label.setText("Threshold value: n/a")
+        if self.current_projection is None:
+            self.threshold_value_label.setText("Threshold value: preview needed")
             return
 
-        value = self._manual_threshold_value(projection)
+        value = self._manual_threshold_value(self.current_projection)
         if self.threshold_method.currentData() == "manual":
             self.threshold_value_label.setText(f"Threshold value: {value:.6g}")
         else:
@@ -404,6 +521,8 @@ class CalciumFlimDock(QWidget):
 
     def _ensure_roi_layer(self) -> None:
         if self._layer_is_present(self.roi_layer):
+            self._connect_roi_label_updates()
+            self._update_roi_labels()
             return
 
         self.roi_layer = self.viewer.add_shapes(
@@ -412,6 +531,58 @@ class CalciumFlimDock(QWidget):
             edge_color="yellow",
             face_color=[1.0, 1.0, 0.0, 0.2],
         )
+        self._connect_roi_label_updates()
+        self._update_roi_labels()
+
+    def _connect_roi_label_updates(self) -> None:
+        if self.roi_layer is None or self._roi_label_source_layer is self.roi_layer:
+            return
+
+        self.roi_layer.events.data.connect(self._update_roi_labels)
+        self._roi_label_source_layer = self.roi_layer
+
+    def _update_roi_labels(self, *_args) -> None:
+        if not self._layer_is_present(self.roi_layer):
+            self._hide_roi_labels()
+            return
+
+        label_positions, labels = roi_label_data(self.roi_layer.data)
+        if len(labels) == 0:
+            self._hide_roi_labels()
+            return
+
+        features = {"roi_label": labels}
+        text_style = {
+            "string": "{roi_label}",
+            "size": 14,
+            "color": "white",
+        }
+
+        if not self._layer_is_present(self.roi_label_layer):
+            self.roi_label_layer = self.viewer.add_points(
+                label_positions,
+                name="ROI labels",
+                ndim=2,
+                size=2,
+                face_color=[1.0, 1.0, 1.0, 0.0],
+                border_color=[1.0, 1.0, 1.0, 0.0],
+                border_width=0,
+                features=features,
+                text=text_style,
+            )
+        else:
+            self.roi_label_layer.data = label_positions
+            self.roi_label_layer.features = features
+            self.roi_label_layer.text = text_style
+            self.roi_label_layer.visible = True
+
+    def _hide_roi_labels(self) -> None:
+        if not self._layer_is_present(self.roi_label_layer):
+            return
+
+        self.roi_label_layer.data = np.empty((0, 2), dtype=float)
+        self.roi_label_layer.features = {"roi_label": []}
+        self.roi_label_layer.visible = False
 
     def _ensure_background_roi_layer(self) -> None:
         if self._layer_is_present(self.background_roi_layer):
@@ -445,22 +616,34 @@ class CalciumFlimDock(QWidget):
         background_roi = None
         background_shape_type = "polygon"
         if len(self.background_roi_layer.data) > 0:
-            background_roi = self.background_roi_layer.data[0]
+            background_roi = np.asarray(self.background_roi_layer.data[0]).copy()
             background_shape_type = str(self.background_roi_layer.shape_type[0])
 
-        try:
-            self.trace_dataframe = extract_traces(
+        rois = [np.asarray(roi).copy() for roi in self.roi_layer.data]
+        shape_types = [str(shape_type) for shape_type in self.roi_layer.shape_type]
+        frame_interval_ms = self.frame_interval_ms.value()
+        backend = self._backend_for_operation()
+
+        def extract_task():
+            return extract_traces(
                 self.image_stack,
-                self.roi_layer.data,
-                frame_interval_ms=self.frame_interval_ms.value(),
-                shape_types=self.roi_layer.shape_type,
+                rois,
+                frame_interval_ms=frame_interval_ms,
+                shape_types=shape_types,
                 background_roi=background_roi,
                 background_shape_type=background_shape_type,
+                backend=backend,
             )
-        except Exception as exc:
-            self._show_error("Could not extract ROI traces", exc)
-            return
 
+        self._run_background(
+            "Extracting ROI traces",
+            extract_task,
+            self._roi_traces_ready,
+            error_title="Could not extract ROI traces",
+        )
+
+    def _roi_traces_ready(self, trace_dataframe) -> None:
+        self.trace_dataframe = trace_dataframe
         self._clear_repeat_analysis_results()
         if not plot_column_available(self.trace_dataframe, self.plot_metric.currentData()):
             self.plot_metric.setCurrentIndex(0)
@@ -475,16 +658,27 @@ class CalciumFlimDock(QWidget):
         if signal_column is None:
             return
 
-        try:
-            self.repeat_dataframe = chunk_trace_windows(
-                self.trace_dataframe,
-                window_s=self.repeat_window_s.value(),
+        trace_dataframe = self.trace_dataframe
+        window_s = self.repeat_window_s.value()
+
+        def repeat_task():
+            repeat_dataframe = chunk_trace_windows(
+                trace_dataframe,
+                window_s=window_s,
                 signal_column=signal_column,
             )
-            self.average_repeat_dataframe = average_repeats(self.repeat_dataframe)
-        except Exception as exc:
-            self._show_error("Could not create repeat average", exc)
-            return
+            average_repeat_dataframe = average_repeats(repeat_dataframe)
+            return repeat_dataframe, average_repeat_dataframe
+
+        self._run_background(
+            "Creating repeat average",
+            repeat_task,
+            self._repeat_average_ready,
+            error_title="Could not create repeat average",
+        )
+
+    def _repeat_average_ready(self, result) -> None:
+        self.repeat_dataframe, self.average_repeat_dataframe = result
 
         if self.repeat_dataframe.empty or self.average_repeat_dataframe.empty:
             self._show_message("No complete repeat windows were found for the selected window size.")
@@ -496,6 +690,7 @@ class CalciumFlimDock(QWidget):
                 self.average_repeat_dataframe,
                 shading="sem",
                 ax=self.plot_axes,
+                max_points=self._plot_max_points(),
             )
         except Exception as exc:
             self._show_error("Could not plot repeat average", exc)
@@ -511,15 +706,25 @@ class CalciumFlimDock(QWidget):
         if signal_column is None:
             return
 
-        try:
-            self.events_dataframe = detect_calcium_events(
-                self.trace_dataframe,
+        trace_dataframe = self.trace_dataframe
+
+        def peak_task():
+            events_dataframe = detect_calcium_events(
+                trace_dataframe,
                 signal_column=signal_column,
             )
-            self.beat_rate_summary_dataframe = summarise_beat_rate(self.events_dataframe)
-        except Exception as exc:
-            self._show_error("Could not detect peaks / beat rate", exc)
-            return
+            beat_rate_summary_dataframe = summarise_beat_rate(events_dataframe)
+            return events_dataframe, beat_rate_summary_dataframe
+
+        self._run_background(
+            "Detecting peaks / beat rate",
+            peak_task,
+            lambda result: self._peak_detection_ready(result, signal_column),
+            error_title="Could not detect peaks / beat rate",
+        )
+
+    def _peak_detection_ready(self, result, signal_column: str) -> None:
+        self.events_dataframe, self.beat_rate_summary_dataframe = result
 
         if self.beat_rate_summary_dataframe.empty:
             self._show_message("Insufficient peaks detected.")
@@ -531,6 +736,7 @@ class CalciumFlimDock(QWidget):
                 self.events_dataframe,
                 signal_column=signal_column,
                 ax=self.plot_axes,
+                max_points=self._plot_max_points(),
             )
             self.current_plot_column = "detected_events"
             self.plot_canvas.draw_idle()
@@ -568,7 +774,12 @@ class CalciumFlimDock(QWidget):
             return
 
         try:
-            plot_trace_dataframe(self.trace_dataframe, y_column=y_column, ax=self.plot_axes)
+            plot_trace_dataframe(
+                self.trace_dataframe,
+                y_column=y_column,
+                ax=self.plot_axes,
+                max_points=self._plot_max_points(),
+            )
         except Exception as exc:
             self.current_plot_column = None
             self._clear_plot("Could not plot ROI traces.")
@@ -704,6 +915,63 @@ class CalciumFlimDock(QWidget):
         self.events_dataframe = None
         self.beat_rate_summary_dataframe = None
 
+    def _plot_max_points(self) -> int | None:
+        if not self.downsample_plot_display.isChecked():
+            return None
+        return int(self.plot_max_points.value())
+
+    def _backend_for_operation(self) -> str:
+        requested = str(self.backend_selector.currentData())
+        warnings: list[str] = []
+        resolved = resolve_backend(requested, warn=warnings.append)
+        if warnings:
+            QMessageBox.warning(self, "Calcium FLIM Imager", warnings[0])
+        return resolved.name
+
+    def _run_background(self, label: str, function, on_return, *, error_title: str) -> None:
+        if thread_worker is None:
+            self._start_busy(label)
+            try:
+                result = function()
+            except Exception as exc:
+                self._finish_busy()
+                self._show_error(error_title, exc)
+                return
+            self._finish_busy()
+            on_return(result)
+            return
+
+        self._start_busy(label)
+        worker = thread_worker(function)()
+        self._workers.append(worker)
+
+        def handle_return(result):
+            self._finish_busy()
+            on_return(result)
+
+        def handle_error(error):
+            self._finish_busy()
+            self._show_error(error_title, _worker_error_to_exception(error))
+
+        def handle_finished():
+            if worker in self._workers:
+                self._workers.remove(worker)
+
+        worker.returned.connect(handle_return)
+        worker.errored.connect(handle_error)
+        worker.finished.connect(handle_finished)
+        worker.start()
+
+    def _start_busy(self, label: str) -> None:
+        self._busy_count += 1
+        self.progress_bar.setVisible(True)
+        self.status_label.setText(f"{label}...")
+
+    def _finish_busy(self) -> None:
+        self._busy_count = max(0, self._busy_count - 1)
+        if self._busy_count == 0:
+            self.progress_bar.setVisible(False)
+
     def _set_or_show_message(self, message: str, show_message: bool) -> None:
         if show_message:
             self._show_message(message)
@@ -718,3 +986,24 @@ class CalciumFlimDock(QWidget):
         message = f"{title}: {exc}"
         self.status_label.setText(message)
         QMessageBox.critical(self, title, str(exc))
+
+
+def _manual_threshold_value_for_projection(projection: np.ndarray, fraction: float) -> float:
+    finite_values = projection[np.isfinite(projection)]
+    if finite_values.size == 0:
+        return 0.0
+
+    min_value = float(finite_values.min())
+    max_value = float(finite_values.max())
+    if np.isclose(min_value, max_value):
+        return min_value
+
+    return min_value + float(fraction) * (max_value - min_value)
+
+
+def _worker_error_to_exception(error) -> Exception:
+    if isinstance(error, Exception):
+        return error
+    if isinstance(error, tuple) and len(error) >= 2 and isinstance(error[1], Exception):
+        return error[1]
+    return RuntimeError(str(error))

@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from calcium_flim_imager.backends import ArrayBackend, resolve_backend, to_numpy
+from calcium_flim_imager.perf import time_block
+
 if TYPE_CHECKING:
     import pandas as pd
 
@@ -35,6 +38,7 @@ def extract_traces(
     f0_percentile: float = 10.0,
     shape_types=None,
     background_shape_type: str = "polygon",
+    backend: str | None = None,
 ) -> "pd.DataFrame":
     """Extract ROI fluorescence traces into a tidy pandas DataFrame.
 
@@ -61,72 +65,77 @@ def extract_traces(
         polygon-coordinate ROIs. Masks ignore shape type.
     background_shape_type:
         Shape type for `background_roi` if it is polygon coordinates.
+    backend:
+        Numerical backend. Use `"auto"` or `"numpy"` for the default CPU path,
+        or `"cupy"` for optional experimental GPU acceleration.
     """
     import pandas as pd
 
-    stack = _validate_stack(data)
-    if frame_interval_ms <= 0:
-        raise ValueError("frame_interval_ms must be positive")
+    with time_block("ROI trace extraction total"):
+        stack = _validate_stack(data)
+        if frame_interval_ms <= 0:
+            raise ValueError("frame_interval_ms must be positive")
 
-    roi_definitions = _normalize_rois(rois, stack.shape[1:], shape_types=shape_types)
-    if not roi_definitions:
-        raise ValueError("At least one ROI is required")
+        with time_block("ROI mask creation"):
+            roi_definitions = _normalize_rois(rois, stack.shape[1:], shape_types=shape_types)
+        if not roi_definitions:
+            raise ValueError("At least one ROI is required")
 
-    frame = np.arange(stack.shape[0], dtype=int)
-    time_s = frame * (frame_interval_ms / 1000.0)
+        array_backend = resolve_backend(backend)
+        backend_stack = _stack_for_backend(stack, array_backend)
+        frame = np.arange(stack.shape[0], dtype=int)
+        time_s = frame * (frame_interval_ms / 1000.0)
 
-    background_mean = None
-    if background_roi is not None:
-        background_mask = roi_to_mask(background_roi, stack.shape[1:], shape_type=background_shape_type)
-        _validate_non_empty_mask(background_mask, "background ROI")
-        background_mean = stack[:, background_mask].mean(axis=1)
+        background_mean = None
+        if background_roi is not None:
+            background_mask = roi_to_mask(background_roi, stack.shape[1:], shape_type=background_shape_type)
+            _validate_non_empty_mask(background_mask, "background ROI")
+            background_mean = _mean_trace_for_mask(backend_stack, background_mask, array_backend)
 
-    records: list[dict[str, Any]] = []
-    for roi_id, mask in roi_definitions:
-        _validate_non_empty_mask(mask, f"ROI {roi_id}")
-        mean_intensity = stack[:, mask].mean(axis=1)
-        area_pixels = int(mask.sum())
+        columns = ["frame", "time_s", "roi_id", "mean_intensity", "area_pixels"]
+        if background_mean is not None:
+            columns.extend(["background_mean", "background_corrected_mean"])
+        columns.append("dff")
 
-        if background_mean is None:
-            signal_for_dff = mean_intensity
-            corrected = None
-        else:
-            corrected = mean_intensity - background_mean
-            signal_for_dff = corrected
+        trace_frames = []
+        with time_block("ROI mean intensity calculation"):
+            for roi_id, mask in roi_definitions:
+                _validate_non_empty_mask(mask, f"ROI {roi_id}")
+                mean_intensity = _mean_trace_for_mask(backend_stack, mask, array_backend)
+                area_pixels = int(mask.sum())
 
-        f0 = calculate_f0(
-            signal_for_dff,
-            method=f0_method,
-            n_frames=f0_n_frames,
-            percentile=f0_percentile,
-        )
-        dff = calculate_dff(signal_for_dff, f0)
+                if background_mean is None:
+                    signal_for_dff = mean_intensity
+                    corrected = None
+                else:
+                    corrected = mean_intensity - background_mean
+                    signal_for_dff = corrected
 
-        for frame_index, time_value, mean_value, dff_value in zip(
-            frame,
-            time_s,
-            mean_intensity,
-            dff,
-            strict=True,
-        ):
-            record: dict[str, Any] = {
-                "frame": int(frame_index),
-                "time_s": float(time_value),
-                "roi_id": roi_id,
-                "mean_intensity": float(mean_value),
-                "area_pixels": area_pixels,
-            }
-            if background_mean is not None and corrected is not None:
-                record["background_mean"] = float(background_mean[frame_index])
-                record["background_corrected_mean"] = float(corrected[frame_index])
-            record["dff"] = float(dff_value)
-            records.append(record)
+                f0 = calculate_f0(
+                    signal_for_dff,
+                    method=f0_method,
+                    n_frames=f0_n_frames,
+                    percentile=f0_percentile,
+                )
+                dff = calculate_dff(signal_for_dff, f0)
 
-    columns = ["frame", "time_s", "roi_id", "mean_intensity", "area_pixels"]
-    if background_mean is not None:
-        columns.extend(["background_mean", "background_corrected_mean"])
-    columns.append("dff")
-    return pd.DataFrame.from_records(records, columns=columns)
+                trace_data: dict[str, Any] = {
+                    "frame": frame,
+                    "time_s": time_s,
+                    "roi_id": roi_id,
+                    "mean_intensity": mean_intensity,
+                    "area_pixels": area_pixels,
+                }
+                if background_mean is not None and corrected is not None:
+                    trace_data["background_mean"] = background_mean
+                    trace_data["background_corrected_mean"] = corrected
+                trace_data["dff"] = dff
+                trace_frames.append(pd.DataFrame(trace_data, columns=columns))
+
+        if not trace_frames:
+            return pd.DataFrame(columns=columns)
+
+        return pd.concat(trace_frames, ignore_index=True).loc[:, columns]
 
 
 def extract_roi_traces(
@@ -135,6 +144,7 @@ def extract_roi_traces(
     *,
     frame_interval_ms: float = 20.0,
     shape_types: Sequence[str] | None = None,
+    backend: str | None = None,
 ) -> list[ROITrace]:
     """Extract mean fluorescence intensity per frame for each ROI.
 
@@ -166,6 +176,8 @@ def extract_roi_traces(
 
     frame = np.arange(stack.shape[0], dtype=int)
     time_s = frame * (frame_interval_ms / 1000.0)
+    array_backend = resolve_backend(backend)
+    backend_stack = _stack_for_backend(stack, array_backend)
 
     traces: list[ROITrace] = []
     for roi_index, (vertices, shape_type) in enumerate(zip(rois, shape_types, strict=True), start=1):
@@ -173,7 +185,7 @@ def extract_roi_traces(
         if not np.any(mask):
             raise ValueError(f"ROI {roi_index} does not contain any pixels")
 
-        mean_intensity = stack[:, mask].mean(axis=1)
+        mean_intensity = _mean_trace_for_mask(backend_stack, mask, array_backend)
         traces.append(
             ROITrace(
                 roi_id=roi_index,
@@ -304,6 +316,21 @@ def _validate_stack(data) -> np.ndarray:
     if stack.ndim != 3:
         raise ValueError(f"Expected data with shape (T, Y, X), found {stack.shape}")
     return stack
+
+
+def _stack_for_backend(stack: np.ndarray, array_backend: ArrayBackend):
+    if array_backend.is_gpu:
+        return array_backend.module.asarray(stack)
+    return stack
+
+
+def _mean_trace_for_mask(stack, mask: np.ndarray, array_backend: ArrayBackend) -> np.ndarray:
+    mask_flat = np.asarray(mask, dtype=bool).ravel()
+    stack_2d = stack.reshape((stack.shape[0], -1))
+    if array_backend.is_gpu:
+        backend_mask = array_backend.module.asarray(mask_flat)
+        return to_numpy(stack_2d[:, backend_mask].mean(axis=1), array_backend)
+    return np.asarray(stack_2d[:, mask_flat].mean(axis=1))
 
 
 def _normalize_rois(rois, image_shape: tuple[int, int], *, shape_types=None) -> list[tuple[Any, np.ndarray]]:

@@ -45,6 +45,27 @@ def test_load_tiff_folder_uses_natural_sorting(tmp_path) -> None:
     assert metadata["source_files"] == ["frame_1.tif", "frame_2.tif", "frame_10.tif"]
 
 
+def test_lazy_tiff_folder_falls_back_to_eager_when_dask_is_unavailable(tmp_path, monkeypatch) -> None:
+    folder = tmp_path / "frames"
+    folder.mkdir()
+    tifffile.imwrite(folder / "frame_1.tif", np.full((2, 2), 1, dtype=np.uint8))
+    tifffile.imwrite(folder / "frame_2.tif", np.full((2, 2), 2, dtype=np.uint8))
+
+    def fake_import_module(name: str):
+        if name.startswith("dask"):
+            raise ImportError("Dask unavailable")
+        return __import__(name)
+
+    monkeypatch.setattr(loading.importlib, "import_module", fake_import_module)
+
+    data, metadata = loading.load_image(folder, lazy=True)
+
+    assert isinstance(data, np.ndarray)
+    assert metadata["lazy_requested"] is True
+    assert metadata["lazy"] is False
+    assert "loaded TIFF folder eagerly" in metadata["lazy_fallback"]
+
+
 def test_load_avi_uses_imageio_frames_and_metadata(tmp_path, monkeypatch) -> None:
     path = tmp_path / "movie.avi"
     path.write_bytes(b"synthetic placeholder")

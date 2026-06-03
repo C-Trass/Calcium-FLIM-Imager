@@ -14,7 +14,7 @@ This project is at `0.1.0-beta`. It is ready for early testing on small datasets
 - Folders of sequential TIFF files, sorted naturally by filename.
 - AVI movies loaded through `imageio`.
 
-All loaded image data is converted internally to a NumPy array with shape `(T, Y, X)`.
+By default, loaded image data is converted internally to a NumPy array with shape `(T, Y, X)`. Optional Dask lazy loading can be enabled for TIFF folders.
 
 ## Not Yet Supported
 
@@ -55,10 +55,10 @@ calcium-flim-imager
 
 1. Click **Load image stack** and choose a TIFF stack, an AVI file, or a folder of sequential TIFF images.
 2. Set the frame interval in milliseconds. The default is `20 ms`.
-3. Draw one or more cell ROIs in the `ROIs` Shapes layer.
+3. Draw one or more cell ROIs in the `ROIs` Shapes layer. On-screen ROI labels are shown in the same order used for exported `roi_id` values.
 4. Optionally draw one background region in the `Background ROI` Shapes layer.
 5. Optionally use the projection and threshold controls to preview a mean projection, max projection, or selected frame. Threshold masks are displayed in the `Threshold mask` layer and are not used as ROIs automatically.
-6. Optionally click **Experimental: Create ROIs from mask** to create rectangular ROIs from connected components in the current threshold mask.
+6. Optionally set the threshold ROI count, then click **Experimental: Create ROIs from mask** to create rectangular ROIs from connected components in the current threshold mask.
 7. Click **Extract ROI traces**.
 8. Use the plot selector to view raw mean intensity, background-corrected intensity, or dF/F0.
 9. Click **Save Plot** to export the current plot as PNG.
@@ -77,6 +77,56 @@ After extracting ROI traces, use the repeat-analysis controls in the dock widget
 5. Export repeat traces, average curves, and beat-rate summaries with the dedicated CSV buttons.
 
 For example, a 100-second recording at 200 fps with a 5-second repeat window produces 20 repeat windows per ROI when partial final windows are dropped.
+
+## Performance
+
+The default numerical backend is NumPy. This is the recommended beta-testing mode and is used by **Auto (NumPy)** and **NumPy** in the backend selector.
+
+Performance logging can be enabled in the GUI with **Performance logging** or before launch with:
+
+```bash
+set CALCIUM_FLIM_IMAGER_PERFORMANCE=1
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:CALCIUM_FLIM_IMAGER_PERFORMANCE = "1"
+calcium-flim-imager
+```
+
+Timing logs are printed with labels such as image loading, ROI mask creation, ROI trace extraction, thresholding, repeat averaging, peak detection, and plotting.
+
+TIFF folder lazy loading is optional and uses Dask when installed:
+
+```bash
+python -m pip install -e ".[lazy]"
+```
+
+Enable **Lazy TIFF folders** in the GUI before loading a TIFF folder. If Dask is not installed, the app falls back to eager NumPy loading and reports that fallback in the status text.
+
+Optional Numba CPU acceleration is listed as a future profiling target:
+
+```bash
+python -m pip install -e ".[cpu]"
+```
+
+No GUI code is JIT compiled. Numba should only be used for isolated numerical functions if profiling shows a clear benefit.
+
+Experimental CuPy GPU support is available through the backend selector:
+
+```bash
+python -m pip install -e ".[gpu]"
+```
+
+GPU acceleration is not required. If **CuPy GPU (experimental)** is selected but CuPy is unavailable, the app shows a warning and falls back to NumPy. GPU work is limited to operations likely to benefit, such as large-stack projection, thresholding, and ROI trace extraction; CSV exports remain CPU-side pandas/NumPy data.
+
+The benchmark script uses synthetic data and does not add large files to the repository:
+
+```bash
+python benchmarks/benchmark_performance.py --quick
+python benchmarks/benchmark_performance.py --backend numpy
+```
 
 ## Data Privacy And Repository Hygiene
 

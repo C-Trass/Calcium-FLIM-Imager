@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+import os
 import re
 from pathlib import Path
 from typing import Iterable
@@ -10,33 +12,47 @@ import imageio.v3 as iio
 import numpy as np
 import tifffile
 
+from calcium_flim_imager.perf import time_block
+
 TIFF_EXTENSIONS = {".tif", ".tiff"}
 AVI_EXTENSIONS = {".avi"}
+LAZY_ENV_VAR = "CALCIUM_FLIM_IMAGER_LAZY"
 
 
-def load_image(path: str | Path) -> tuple[np.ndarray, dict]:
+def load_image(path: str | Path, *, lazy: bool | None = None) -> tuple[np.ndarray, dict]:
     """Load an image stack and metadata from a TIFF, TIFF folder, or AVI.
 
     The returned image data is always shaped as `(T, Y, X)`. Grayscale data
     preserves its dtype. RGB/RGBA data is accepted only when the first three
     channels are identical, allowing grayscale movies encoded as RGB to be
     collapsed without changing intensity values or dtype.
+
+    Lazy loading is currently supported only for TIFF folders and requires the
+    optional Dask dependency.
     """
-    input_path = Path(path)
-    if not input_path.exists():
-        raise FileNotFoundError(input_path)
+    with time_block("image loading total"):
+        input_path = Path(path)
+        if not input_path.exists():
+            raise FileNotFoundError(input_path)
 
-    if input_path.is_dir():
-        return _load_tiff_folder_with_metadata(input_path)
+        lazy_requested = _lazy_requested(lazy)
+        if input_path.is_dir():
+            return _load_tiff_folder_with_metadata(input_path, lazy=lazy_requested)
 
-    suffix = input_path.suffix.lower()
-    if suffix in TIFF_EXTENSIONS:
-        return _load_tiff_file_with_metadata(input_path)
-    if suffix in AVI_EXTENSIONS:
-        return _load_avi_file_with_metadata(input_path)
+        suffix = input_path.suffix.lower()
+        if suffix in TIFF_EXTENSIONS:
+            data, metadata = _load_tiff_file_with_metadata(input_path)
+            metadata["lazy"] = False
+            metadata["lazy_requested"] = lazy_requested
+            return data, metadata
+        if suffix in AVI_EXTENSIONS:
+            data, metadata = _load_avi_file_with_metadata(input_path)
+            metadata["lazy"] = False
+            metadata["lazy_requested"] = lazy_requested
+            return data, metadata
 
-    supported = ", ".join(sorted(TIFF_EXTENSIONS | AVI_EXTENSIONS))
-    raise ValueError(f"Unsupported image stack format '{suffix}'. Supported file types: {supported}")
+        supported = ", ".join(sorted(TIFF_EXTENSIONS | AVI_EXTENSIONS))
+        raise ValueError(f"Unsupported image stack format '{suffix}'. Supported file types: {supported}")
 
 
 def load_image_stack(path: str | Path) -> np.ndarray:
@@ -73,8 +89,10 @@ def normalize_to_tyx(data: np.ndarray) -> np.ndarray:
 
 
 def _load_tiff_file_with_metadata(path: Path) -> tuple[np.ndarray, dict]:
-    raw_data = tifffile.imread(path)
-    data = _normalize_to_tyx(raw_data, source_description=str(path))
+    with time_block("TIFF file read"):
+        raw_data = tifffile.imread(path)
+    with time_block("image normalization"):
+        data = _normalize_to_tyx(raw_data, source_description=str(path))
     metadata = _build_metadata(
         source_path=path,
         loader_type="tiff_file",
@@ -84,7 +102,7 @@ def _load_tiff_file_with_metadata(path: Path) -> tuple[np.ndarray, dict]:
     return data, metadata
 
 
-def _load_tiff_folder_with_metadata(folder: Path) -> tuple[np.ndarray, dict]:
+def _load_tiff_folder_with_metadata(folder: Path, *, lazy: bool = False) -> tuple[np.ndarray, dict]:
     tiff_paths = sorted(
         (child for child in folder.iterdir() if child.is_file() and child.suffix.lower() in TIFF_EXTENSIONS),
         key=_natural_sort_key,
@@ -92,16 +110,23 @@ def _load_tiff_folder_with_metadata(folder: Path) -> tuple[np.ndarray, dict]:
     if not tiff_paths:
         raise ValueError(f"No TIFF files found in {folder}")
 
+    if lazy:
+        lazy_result = _load_tiff_folder_lazy(folder, tiff_paths)
+        if lazy_result is not None:
+            return lazy_result
+
     stacks: list[np.ndarray] = []
     original_shapes: list[tuple[int, ...]] = []
-    for tiff_path in tiff_paths:
-        raw_data = tifffile.imread(tiff_path)
-        raw_array = np.asarray(raw_data)
-        original_shapes.append(_shape_tuple(raw_array.shape))
-        stacks.append(_normalize_to_tyx(raw_array, source_description=str(tiff_path)))
+    with time_block("TIFF folder frame reads"):
+        for tiff_path in tiff_paths:
+            raw_data = tifffile.imread(tiff_path)
+            raw_array = np.asarray(raw_data)
+            original_shapes.append(_shape_tuple(raw_array.shape))
+            stacks.append(_normalize_to_tyx(raw_array, source_description=str(tiff_path)))
 
     _validate_folder_stacks(stacks, tiff_paths)
-    data = np.concatenate(stacks, axis=0)
+    with time_block("TIFF folder stack concatenate"):
+        data = np.concatenate(stacks, axis=0)
     metadata = _build_metadata(
         source_path=folder,
         loader_type="tiff_folder",
@@ -110,17 +135,23 @@ def _load_tiff_folder_with_metadata(folder: Path) -> tuple[np.ndarray, dict]:
     )
     metadata["file_count"] = len(tiff_paths)
     metadata["source_files"] = [path.name for path in tiff_paths]
+    metadata["lazy"] = False
+    metadata["lazy_requested"] = lazy
+    if lazy:
+        metadata["lazy_fallback"] = "Dask is not installed or could not be imported; loaded TIFF folder eagerly."
     return data, metadata
 
 
 def _load_avi_file_with_metadata(path: Path) -> tuple[np.ndarray, dict]:
-    frames = [np.asarray(frame) for frame in iio.imiter(str(path))]
+    with time_block("AVI frame read"):
+        frames = [np.asarray(frame) for frame in iio.imiter(str(path))]
     if not frames:
         raise ValueError(f"No frames found in {path}")
 
     _validate_frame_shapes(frames, path)
     raw_shape = (len(frames),) + _shape_tuple(frames[0].shape)
-    data = _avi_frames_to_tyx(frames, path)
+    with time_block("AVI frame normalization"):
+        data = _avi_frames_to_tyx(frames, path)
     metadata = _build_metadata(
         source_path=path,
         loader_type="avi_file",
@@ -128,6 +159,42 @@ def _load_avi_file_with_metadata(path: Path) -> tuple[np.ndarray, dict]:
         data=data,
     )
     return data, metadata
+
+
+def _load_tiff_folder_lazy(folder: Path, tiff_paths: list[Path]) -> tuple[np.ndarray, dict] | None:
+    try:
+        dask = importlib.import_module("dask")
+        da = importlib.import_module("dask.array")
+    except Exception:
+        return None
+
+    with time_block("TIFF folder lazy graph setup"):
+        sample_raw = tifffile.imread(tiff_paths[0])
+        sample = _normalize_to_tyx(np.asarray(sample_raw), source_description=str(tiff_paths[0]))
+        delayed_arrays = []
+        for tiff_path in tiff_paths:
+            delayed_read = dask.delayed(_read_tiff_normalized)(tiff_path)
+            delayed_arrays.append(da.from_delayed(delayed_read, shape=sample.shape, dtype=sample.dtype))
+
+        data = da.concatenate(delayed_arrays, axis=0)
+
+    metadata = _build_metadata(
+        source_path=folder,
+        loader_type="tiff_folder_lazy_dask",
+        original_shape=(len(tiff_paths),) + _shape_tuple(np.asarray(sample_raw).shape),
+        data=data,
+    )
+    metadata["file_count"] = len(tiff_paths)
+    metadata["source_files"] = [path.name for path in tiff_paths]
+    metadata["lazy"] = True
+    metadata["lazy_requested"] = True
+    metadata["lazy_backend"] = "dask"
+    return data, metadata
+
+
+def _read_tiff_normalized(path: Path) -> np.ndarray:
+    raw_data = tifffile.imread(path)
+    return _normalize_to_tyx(np.asarray(raw_data), source_description=str(path))
 
 
 def _avi_frames_to_tyx(frames: list[np.ndarray], path: Path) -> np.ndarray:
@@ -272,3 +339,9 @@ def _shape_tuple(shape: Iterable[int]) -> tuple[int, ...]:
 def _natural_sort_key(path: Path) -> list[int | str]:
     parts = re.split(r"(\d+)", path.name.lower())
     return [int(part) if part.isdigit() else part for part in parts]
+
+
+def _lazy_requested(lazy: bool | None) -> bool:
+    if lazy is not None:
+        return bool(lazy)
+    return os.environ.get(LAZY_ENV_VAR, "").lower() in {"1", "true", "yes", "on"}

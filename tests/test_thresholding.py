@@ -132,3 +132,46 @@ def test_component_rectangles_returns_bounding_boxes_with_min_area() -> None:
             ]
         ),
     )
+
+
+def test_component_rectangles_respects_max_components() -> None:
+    mask = np.array(
+        [
+            [True, False, True, False],
+            [False, False, False, False],
+            [True, False, True, False],
+        ]
+    )
+
+    rectangles = component_rectangles(mask, max_components=2)
+
+    assert len(rectangles) == 2
+    np.testing.assert_array_equal(
+        rectangles[0],
+        np.array(
+            [
+                [0.0, 0.0],
+                [0.0, 1.0],
+                [1.0, 1.0],
+                [1.0, 0.0],
+            ]
+        ),
+    )
+    np.testing.assert_array_equal(
+        rectangles[1],
+        np.array(
+            [
+                [0.0, 2.0],
+                [0.0, 3.0],
+                [1.0, 3.0],
+                [1.0, 2.0],
+            ]
+        ),
+    )
+
+
+def test_component_rectangles_rejects_non_positive_max_components() -> None:
+    mask = np.ones((2, 2), dtype=bool)
+
+    with pytest.raises(ValueError, match="max_components"):
+        component_rectangles(mask, max_components=0)

@@ -39,6 +39,19 @@ dev = [
     "pytest>=7.4",
     "build>=1.0",
 ]
+lazy = [
+    "dask[array]>=2024.1",
+]
+cpu = [
+    "numba>=0.59",
+]
+gpu = [
+    "cupy-cuda12x>=13",
+]
+performance = [
+    "dask[array]>=2024.1",
+    "numba>=0.59",
+]
 
 [project.scripts]
 calcium-flim-imager = "calcium_flim_imager.app:main"

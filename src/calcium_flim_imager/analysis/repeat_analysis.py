@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks
 
+from calcium_flim_imager.perf import time_block
+
 REPEAT_COLUMNS = ["roi_id", "repeat_id", "repeat_time_s", "global_time_s", "frame", "signal"]
 EVENT_COLUMNS = [
     "roi_id",
@@ -45,56 +47,57 @@ def chunk_trace_windows(
     drop_partial: bool = True,
 ) -> pd.DataFrame:
     """Split each ROI trace into repeated fixed-duration windows."""
-    _require_columns(trace_df, [signal_column, time_column, roi_column])
-    if window_s <= 0:
-        raise ValueError("window_s must be positive")
+    with time_block("repeat window chunking"):
+        _require_columns(trace_df, [signal_column, time_column, roi_column])
+        if window_s <= 0:
+            raise ValueError("window_s must be positive")
 
-    records: list[dict[str, Any]] = []
-    for roi_id, roi_trace in trace_df.sort_values([roi_column, time_column]).groupby(roi_column, sort=False):
-        roi_trace = roi_trace.reset_index(drop=True)
-        if roi_trace.empty:
-            continue
-
-        dt = _estimate_sample_interval_s(roi_trace[time_column].to_numpy(dtype=float))
-        window_frames = max(1, int(round(window_s / dt)))
-        sample_index = np.arange(len(roi_trace), dtype=int)
-        repeat_ids = sample_index // window_frames
-        repeat_frame_index = sample_index % window_frames
-
-        if drop_partial:
-            counts = pd.Series(repeat_ids).value_counts()
-            complete_repeat_ids = set(int(repeat_id) for repeat_id, count in counts.items() if count == window_frames)
-        else:
-            complete_repeat_ids = set(int(repeat_id) for repeat_id in np.unique(repeat_ids))
-
-        frame_values = (
-            roi_trace["frame"].to_numpy()
-            if "frame" in roi_trace.columns
-            else sample_index
-        )
-
-        for row_index, repeat_id, frame_in_repeat in zip(
-            sample_index,
-            repeat_ids,
-            repeat_frame_index,
-            strict=True,
-        ):
-            repeat_id = int(repeat_id)
-            if repeat_id not in complete_repeat_ids:
+        records: list[dict[str, Any]] = []
+        for roi_id, roi_trace in trace_df.sort_values([roi_column, time_column]).groupby(roi_column, sort=False):
+            roi_trace = roi_trace.reset_index(drop=True)
+            if roi_trace.empty:
                 continue
 
-            records.append(
-                {
-                    "roi_id": roi_id,
-                    "repeat_id": repeat_id,
-                    "repeat_time_s": float(frame_in_repeat * dt),
-                    "global_time_s": float(roi_trace.loc[row_index, time_column]),
-                    "frame": int(frame_values[row_index]),
-                    "signal": float(roi_trace.loc[row_index, signal_column]),
-                }
+            dt = _estimate_sample_interval_s(roi_trace[time_column].to_numpy(dtype=float))
+            window_frames = max(1, int(round(window_s / dt)))
+            sample_index = np.arange(len(roi_trace), dtype=int)
+            repeat_ids = sample_index // window_frames
+            repeat_frame_index = sample_index % window_frames
+
+            if drop_partial:
+                counts = pd.Series(repeat_ids).value_counts()
+                complete_repeat_ids = set(int(repeat_id) for repeat_id, count in counts.items() if count == window_frames)
+            else:
+                complete_repeat_ids = set(int(repeat_id) for repeat_id in np.unique(repeat_ids))
+
+            frame_values = (
+                roi_trace["frame"].to_numpy()
+                if "frame" in roi_trace.columns
+                else sample_index
             )
 
-    return pd.DataFrame.from_records(records, columns=REPEAT_COLUMNS)
+            for row_index, repeat_id, frame_in_repeat in zip(
+                sample_index,
+                repeat_ids,
+                repeat_frame_index,
+                strict=True,
+            ):
+                repeat_id = int(repeat_id)
+                if repeat_id not in complete_repeat_ids:
+                    continue
+
+                records.append(
+                    {
+                        "roi_id": roi_id,
+                        "repeat_id": repeat_id,
+                        "repeat_time_s": float(frame_in_repeat * dt),
+                        "global_time_s": float(roi_trace.loc[row_index, time_column]),
+                        "frame": int(frame_values[row_index]),
+                        "signal": float(roi_trace.loc[row_index, signal_column]),
+                    }
+                )
+
+        return pd.DataFrame.from_records(records, columns=REPEAT_COLUMNS)
 
 
 def average_repeats(
@@ -103,18 +106,19 @@ def average_repeats(
     group_columns: tuple = ("roi_id", "repeat_time_s"),
 ) -> pd.DataFrame:
     """Average repeated calcium windows by ROI and repeat time."""
-    _require_columns(repeat_df, [signal_column, *group_columns])
+    with time_block("repeat averaging"):
+        _require_columns(repeat_df, [signal_column, *group_columns])
 
-    summary = (
-        repeat_df.groupby(list(group_columns), sort=True)[signal_column]
-        .agg(mean_signal="mean", sd_signal="std", n_repeats="count")
-        .reset_index()
-    )
-    summary["sd_signal"] = summary["sd_signal"].fillna(0.0)
-    summary["sem_signal"] = summary["sd_signal"] / np.sqrt(summary["n_repeats"])
+        summary = (
+            repeat_df.groupby(list(group_columns), sort=True)[signal_column]
+            .agg(mean_signal="mean", sd_signal="std", n_repeats="count")
+            .reset_index()
+        )
+        summary["sd_signal"] = summary["sd_signal"].fillna(0.0)
+        summary["sem_signal"] = summary["sd_signal"] / np.sqrt(summary["n_repeats"])
 
-    ordered_columns = [*group_columns, "mean_signal", "sd_signal", "sem_signal", "n_repeats"]
-    return summary.loc[:, ordered_columns]
+        ordered_columns = [*group_columns, "mean_signal", "sd_signal", "sem_signal", "n_repeats"]
+        return summary.loc[:, ordered_columns]
 
 
 def detect_calcium_events(
@@ -127,116 +131,118 @@ def detect_calcium_events(
     smoothing_window_frames: int = 5,
 ) -> pd.DataFrame:
     """Detect calcium peaks, troughs, and inter-peak intervals per ROI."""
-    _require_columns(trace_df, [signal_column, time_column, roi_column])
-    if min_peak_distance_s <= 0:
-        raise ValueError("min_peak_distance_s must be positive")
-    if smoothing_window_frames <= 0:
-        raise ValueError("smoothing_window_frames must be positive")
+    with time_block("peak detection"):
+        _require_columns(trace_df, [signal_column, time_column, roi_column])
+        if min_peak_distance_s <= 0:
+            raise ValueError("min_peak_distance_s must be positive")
+        if smoothing_window_frames <= 0:
+            raise ValueError("smoothing_window_frames must be positive")
 
-    records: list[dict[str, Any]] = []
-    for roi_id, roi_trace in trace_df.sort_values([roi_column, time_column]).groupby(roi_column, sort=False):
-        roi_trace = roi_trace.reset_index(drop=True)
-        time_s = roi_trace[time_column].to_numpy(dtype=float)
-        signal = roi_trace[signal_column].to_numpy(dtype=float)
-        frame = roi_trace["frame"].to_numpy() if "frame" in roi_trace.columns else np.arange(len(roi_trace))
+        records: list[dict[str, Any]] = []
+        for roi_id, roi_trace in trace_df.sort_values([roi_column, time_column]).groupby(roi_column, sort=False):
+            roi_trace = roi_trace.reset_index(drop=True)
+            time_s = roi_trace[time_column].to_numpy(dtype=float)
+            signal = roi_trace[signal_column].to_numpy(dtype=float)
+            frame = roi_trace["frame"].to_numpy() if "frame" in roi_trace.columns else np.arange(len(roi_trace))
 
-        if len(roi_trace) < 3:
-            records.append(_insufficient_peak_record(roi_id, time_s))
-            continue
+            if len(roi_trace) < 3:
+                records.append(_insufficient_peak_record(roi_id, time_s))
+                continue
 
-        smoothed = _smooth_signal(signal, smoothing_window_frames)
-        dt = _estimate_sample_interval_s(time_s)
-        min_distance_frames = max(1, int(round(min_peak_distance_s / dt)))
-        peak_indices, _peak_props = find_peaks(
-            smoothed,
-            distance=min_distance_frames,
-            prominence=prominence,
-        )
-        trough_indices, _trough_props = find_peaks(
-            -smoothed,
-            distance=min_distance_frames,
-            prominence=prominence,
-        )
-
-        if peak_indices.size < 2:
-            records.append(_insufficient_peak_record(roi_id, time_s, n_peaks=int(peak_indices.size)))
-            continue
-
-        inter_peak_intervals = np.diff(time_s[peak_indices])
-        mean_inter_peak_interval = float(np.mean(inter_peak_intervals))
-        beat_rate_bpm = 60.0 / mean_inter_peak_interval if mean_inter_peak_interval > 0 else np.nan
-        recording_duration_s = _recording_duration(time_s)
-
-        for event_id, peak_index in enumerate(peak_indices, start=1):
-            trough_index = _nearest_preceding_index(trough_indices, peak_index)
-            inter_peak_interval = np.nan
-            if event_id > 1:
-                inter_peak_interval = float(time_s[peak_index] - time_s[peak_indices[event_id - 2]])
-
-            records.append(
-                {
-                    "roi_id": roi_id,
-                    "event_id": event_id,
-                    "peak_time_s": float(time_s[peak_index]),
-                    "peak_frame": int(frame[peak_index]),
-                    "peak_amplitude": float(signal[peak_index]),
-                    "trough_time_s": float(time_s[trough_index]) if trough_index is not None else np.nan,
-                    "trough_frame": int(frame[trough_index]) if trough_index is not None else np.nan,
-                    "trough_amplitude": float(signal[trough_index]) if trough_index is not None else np.nan,
-                    "inter_peak_interval_s": inter_peak_interval,
-                    "beat_rate_bpm": beat_rate_bpm,
-                    "recording_duration_s": recording_duration_s,
-                    "n_detected_peaks": int(peak_indices.size),
-                    "status": "ok",
-                }
+            smoothed = _smooth_signal(signal, smoothing_window_frames)
+            dt = _estimate_sample_interval_s(time_s)
+            min_distance_frames = max(1, int(round(min_peak_distance_s / dt)))
+            peak_indices, _peak_props = find_peaks(
+                smoothed,
+                distance=min_distance_frames,
+                prominence=prominence,
+            )
+            trough_indices, _trough_props = find_peaks(
+                -smoothed,
+                distance=min_distance_frames,
+                prominence=prominence,
             )
 
-    return pd.DataFrame.from_records(records, columns=EVENT_COLUMNS)
+            if peak_indices.size < 2:
+                records.append(_insufficient_peak_record(roi_id, time_s, n_peaks=int(peak_indices.size)))
+                continue
+
+            inter_peak_intervals = np.diff(time_s[peak_indices])
+            mean_inter_peak_interval = float(np.mean(inter_peak_intervals))
+            beat_rate_bpm = 60.0 / mean_inter_peak_interval if mean_inter_peak_interval > 0 else np.nan
+            recording_duration_s = _recording_duration(time_s)
+
+            for event_id, peak_index in enumerate(peak_indices, start=1):
+                trough_index = _nearest_preceding_index(trough_indices, peak_index)
+                inter_peak_interval = np.nan
+                if event_id > 1:
+                    inter_peak_interval = float(time_s[peak_index] - time_s[peak_indices[event_id - 2]])
+
+                records.append(
+                    {
+                        "roi_id": roi_id,
+                        "event_id": event_id,
+                        "peak_time_s": float(time_s[peak_index]),
+                        "peak_frame": int(frame[peak_index]),
+                        "peak_amplitude": float(signal[peak_index]),
+                        "trough_time_s": float(time_s[trough_index]) if trough_index is not None else np.nan,
+                        "trough_frame": int(frame[trough_index]) if trough_index is not None else np.nan,
+                        "trough_amplitude": float(signal[trough_index]) if trough_index is not None else np.nan,
+                        "inter_peak_interval_s": inter_peak_interval,
+                        "beat_rate_bpm": beat_rate_bpm,
+                        "recording_duration_s": recording_duration_s,
+                        "n_detected_peaks": int(peak_indices.size),
+                        "status": "ok",
+                    }
+                )
+
+        return pd.DataFrame.from_records(records, columns=EVENT_COLUMNS)
 
 
 def summarise_beat_rate(events_df: pd.DataFrame) -> pd.DataFrame:
     """Summarise detected beat rate per ROI."""
-    if events_df.empty:
-        return pd.DataFrame(columns=BEAT_RATE_COLUMNS)
-    _require_columns(events_df, ["roi_id", "peak_time_s", "inter_peak_interval_s", "status"])
+    with time_block("beat-rate summary"):
+        if events_df.empty:
+            return pd.DataFrame(columns=BEAT_RATE_COLUMNS)
+        _require_columns(events_df, ["roi_id", "peak_time_s", "inter_peak_interval_s", "status"])
 
-    summaries: list[dict[str, Any]] = []
-    for roi_id, events in events_df.groupby("roi_id", sort=False):
-        ok_events = events[events["status"] == "ok"]
-        peak_times = ok_events["peak_time_s"].dropna().to_numpy(dtype=float)
-        intervals = ok_events["inter_peak_interval_s"].dropna().to_numpy(dtype=float)
+        summaries: list[dict[str, Any]] = []
+        for roi_id, events in events_df.groupby("roi_id", sort=False):
+            ok_events = events[events["status"] == "ok"]
+            peak_times = ok_events["peak_time_s"].dropna().to_numpy(dtype=float)
+            intervals = ok_events["inter_peak_interval_s"].dropna().to_numpy(dtype=float)
 
-        if peak_times.size < 2 or intervals.size == 0:
+            if peak_times.size < 2 or intervals.size == 0:
+                duration = _recording_duration_from_events(events)
+                summaries.append(
+                    {
+                        "roi_id": roi_id,
+                        "n_peaks": _n_peaks_from_events(events, peak_times),
+                        "mean_inter_peak_interval_s": np.nan,
+                        "sd_inter_peak_interval_s": np.nan,
+                        "mean_beat_rate_bpm": np.nan,
+                        "recording_duration_s": duration,
+                        "status": "insufficient peaks",
+                    }
+                )
+                continue
+
+            mean_interval = float(np.mean(intervals))
+            sd_interval = float(np.std(intervals, ddof=1)) if intervals.size > 1 else 0.0
             duration = _recording_duration_from_events(events)
             summaries.append(
                 {
                     "roi_id": roi_id,
-                    "n_peaks": _n_peaks_from_events(events, peak_times),
-                    "mean_inter_peak_interval_s": np.nan,
-                    "sd_inter_peak_interval_s": np.nan,
-                    "mean_beat_rate_bpm": np.nan,
+                    "n_peaks": int(peak_times.size),
+                    "mean_inter_peak_interval_s": mean_interval,
+                    "sd_inter_peak_interval_s": sd_interval,
+                    "mean_beat_rate_bpm": 60.0 / mean_interval if mean_interval > 0 else np.nan,
                     "recording_duration_s": duration,
-                    "status": "insufficient peaks",
+                    "status": "ok",
                 }
             )
-            continue
 
-        mean_interval = float(np.mean(intervals))
-        sd_interval = float(np.std(intervals, ddof=1)) if intervals.size > 1 else 0.0
-        duration = _recording_duration_from_events(events)
-        summaries.append(
-            {
-                "roi_id": roi_id,
-                "n_peaks": int(peak_times.size),
-                "mean_inter_peak_interval_s": mean_interval,
-                "sd_inter_peak_interval_s": sd_interval,
-                "mean_beat_rate_bpm": 60.0 / mean_interval if mean_interval > 0 else np.nan,
-                "recording_duration_s": duration,
-                "status": "ok",
-            }
-        )
-
-    return pd.DataFrame.from_records(summaries, columns=BEAT_RATE_COLUMNS)
+        return pd.DataFrame.from_records(summaries, columns=BEAT_RATE_COLUMNS)
 
 
 def _require_columns(dataframe: pd.DataFrame, columns: Sequence[str]) -> None:

@@ -47,3 +47,20 @@ def test_plot_column_available_checks_trace_table_columns() -> None:
 
     assert plot_column_available(traces, "dff")
     assert not plot_column_available(traces, "background_corrected_mean")
+
+
+def test_plot_trace_dataframe_downsamples_display_only() -> None:
+    traces = pd.DataFrame(
+        {
+            "frame": range(1000),
+            "time_s": [index * 0.005 for index in range(1000)],
+            "roi_id": [1] * 1000,
+            "dff": [float(index) for index in range(1000)],
+        }
+    )
+
+    fig, ax = plot_trace_dataframe(traces, y_column="dff", max_points=100)
+
+    assert len(traces) == 1000
+    assert len(ax.lines[0].get_xdata()) == 100
+    fig.canvas.draw()
