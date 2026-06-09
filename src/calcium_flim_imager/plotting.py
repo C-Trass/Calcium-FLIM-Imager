@@ -13,6 +13,11 @@ PLOT_COLUMNS = {
     "mean_intensity": ("Raw mean intensity", "Mean fluorescence intensity"),
     "background_corrected_mean": ("Background-corrected intensity", "Background-corrected intensity"),
     "dff": ("dF/F0", "dF/F0"),
+    "tau_mean_ns": ("Mean lifetime", "Mean lifetime (ns)"),
+    "tau_fast_ns": ("Fast lifetime", "Fast lifetime (ns)"),
+    "tau_slow_ns": ("Slow lifetime", "Slow lifetime (ns)"),
+    "f_slow": ("Slow fraction", "Slow fraction"),
+    "photon_count": ("Photon count", "Photon count"),
 }
 
 

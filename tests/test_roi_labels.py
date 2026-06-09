@@ -2,7 +2,15 @@ from __future__ import annotations
 
 import numpy as np
 
-from calcium_flim_imager.roi_labels import roi_label_data, roi_label_position
+from calcium_flim_imager.roi_labels import roi_label_data, roi_label_position, roi_label_strings
+
+
+def test_roi_label_strings_numbers_rois_in_input_order() -> None:
+    rois = [object(), object(), object()]
+
+    labels = roi_label_strings(rois)
+
+    assert labels == ["ROI 1", "ROI 2", "ROI 3"]
 
 
 def test_roi_label_data_numbers_rois_in_input_order() -> None:

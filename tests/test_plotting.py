@@ -64,3 +64,20 @@ def test_plot_trace_dataframe_downsamples_display_only() -> None:
     assert len(traces) == 1000
     assert len(ax.lines[0].get_xdata()) == 100
     fig.canvas.draw()
+
+
+def test_plot_trace_dataframe_supports_flim_lifetime_columns() -> None:
+    traces = pd.DataFrame(
+        {
+            "frame": [0, 1],
+            "time_s": [0.0, 0.02],
+            "roi_id": ["ROI_1", "ROI_1"],
+            "tau_mean_ns": [2.1, 2.2],
+        }
+    )
+
+    fig, ax = plot_trace_dataframe(traces, y_column="tau_mean_ns")
+
+    assert ax.get_ylabel() == "Mean lifetime (ns)"
+    assert ax.get_title() == "Mean lifetime"
+    fig.canvas.draw()

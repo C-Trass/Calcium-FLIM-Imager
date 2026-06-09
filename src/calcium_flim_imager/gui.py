@@ -32,6 +32,7 @@ from calcium_flim_imager.export import (
     export_repeat_traces_csv,
     export_trace_dataframe_csv,
 )
+from calcium_flim_imager.flim.derived_loader import FLIM_SIGNAL_COLUMNS, load_roi_lifetime_traces_csv
 from calcium_flim_imager.loading import load_image
 from calcium_flim_imager.perf import performance_enabled, set_performance_logging
 from calcium_flim_imager.analysis.repeat_analysis import (
@@ -47,7 +48,8 @@ from calcium_flim_imager.plotting import (
     plot_trace_dataframe,
 )
 from calcium_flim_imager.roi import extract_traces
-from calcium_flim_imager.roi_labels import roi_label_data
+from calcium_flim_imager.roi_creation import centered_rectangle_rois
+from calcium_flim_imager.roi_labels import roi_label_data, roi_label_strings
 from calcium_flim_imager.thresholding import component_rectangles, make_projection, threshold_image
 
 try:
@@ -97,6 +99,10 @@ class CalciumFlimDock(QWidget):
         load_menu.addAction("Load TIFF folder...", self._choose_tiff_folder)
         self.load_button.setMenu(load_menu)
         layout.addWidget(self.load_button)
+
+        self.load_flim_traces_button = QPushButton("Load derived FLIM trace CSV")
+        self.load_flim_traces_button.clicked.connect(self._choose_flim_trace_csv)
+        layout.addWidget(self.load_flim_traces_button)
 
         performance_row = QHBoxLayout()
         self.performance_logging = QCheckBox("Performance logging")
@@ -173,12 +179,44 @@ class CalciumFlimDock(QWidget):
         self.component_min_area.setRange(1, 1_000_000)
         self.component_min_area.setValue(5)
         component_row.addWidget(self.component_min_area)
-        component_row.addWidget(QLabel("ROIs"))
+        layout.addLayout(component_row)
+
+        component_count_row = QHBoxLayout()
+        component_count_label = QLabel("Number of ROIs to create")
+        component_count_label.setWordWrap(True)
+        component_count_row.addWidget(component_count_label)
         self.component_roi_count = QSpinBox()
         self.component_roi_count.setRange(1, 1_000_000)
         self.component_roi_count.setValue(1)
-        component_row.addWidget(self.component_roi_count)
-        layout.addLayout(component_row)
+        component_count_row.addWidget(self.component_roi_count)
+        layout.addLayout(component_count_row)
+
+        roi_size_row = QHBoxLayout()
+        roi_size_row.addWidget(QLabel("ROI width"))
+        self.manual_roi_width = QSpinBox()
+        self.manual_roi_width.setRange(1, 1_000_000)
+        self.manual_roi_width.setValue(50)
+        self.manual_roi_width.setSuffix(" px")
+        roi_size_row.addWidget(self.manual_roi_width)
+        roi_size_row.addWidget(QLabel("height"))
+        self.manual_roi_height = QSpinBox()
+        self.manual_roi_height.setRange(1, 1_000_000)
+        self.manual_roi_height.setValue(50)
+        self.manual_roi_height.setSuffix(" px")
+        roi_size_row.addWidget(self.manual_roi_height)
+        layout.addLayout(roi_size_row)
+
+        self.replace_existing_rois = QCheckBox("Replace existing ROIs")
+        self.replace_existing_rois.setChecked(True)
+        layout.addWidget(self.replace_existing_rois)
+
+        self.create_manual_rois_button = QPushButton("Create movable ROIs")
+        self.create_manual_rois_button.clicked.connect(self._create_manual_rois)
+        layout.addWidget(self.create_manual_rois_button)
+
+        self.clear_rois_button = QPushButton("Clear ROIs")
+        self.clear_rois_button.clicked.connect(self._clear_rois)
+        layout.addWidget(self.clear_rois_button)
 
         self.create_rois_button = QPushButton("Experimental: Create ROIs from mask")
         self.create_rois_button.clicked.connect(self._create_rois_from_threshold_mask)
@@ -204,6 +242,11 @@ class CalciumFlimDock(QWidget):
         self.analysis_signal.addItem("Raw mean intensity", "mean_intensity")
         self.analysis_signal.addItem("Background-corrected intensity", "background_corrected_mean")
         self.analysis_signal.addItem("dF/F0", "dff")
+        self.analysis_signal.addItem("Mean lifetime", "tau_mean_ns")
+        self.analysis_signal.addItem("Fast lifetime", "tau_fast_ns")
+        self.analysis_signal.addItem("Slow lifetime", "tau_slow_ns")
+        self.analysis_signal.addItem("Slow fraction", "f_slow")
+        self.analysis_signal.addItem("Photon count", "photon_count")
         analysis_signal_row.addWidget(self.analysis_signal)
         layout.addLayout(analysis_signal_row)
 
@@ -233,6 +276,11 @@ class CalciumFlimDock(QWidget):
         self.plot_metric.addItem("Raw mean intensity", "mean_intensity")
         self.plot_metric.addItem("Background-corrected intensity", "background_corrected_mean")
         self.plot_metric.addItem("dF/F0", "dff")
+        self.plot_metric.addItem("Mean lifetime", "tau_mean_ns")
+        self.plot_metric.addItem("Fast lifetime", "tau_fast_ns")
+        self.plot_metric.addItem("Slow lifetime", "tau_slow_ns")
+        self.plot_metric.addItem("Slow fraction", "f_slow")
+        self.plot_metric.addItem("Photon count", "photon_count")
         self.plot_metric.currentIndexChanged.connect(self._refresh_plot_from_selection)
         plot_row.addWidget(self.plot_metric)
         layout.addLayout(plot_row)
@@ -288,6 +336,47 @@ class CalciumFlimDock(QWidget):
         path = QFileDialog.getExistingDirectory(self, "Load TIFF folder")
         if path:
             self._load_path(Path(path))
+
+    def _choose_flim_trace_csv(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load derived FLIM trace CSV",
+            "",
+            "CSV files (*.csv);;All files (*)",
+        )
+        if path:
+            self._load_flim_trace_csv(Path(path))
+
+    def _load_flim_trace_csv(self, path: Path) -> None:
+        def load_task():
+            return load_roi_lifetime_traces_csv(path)
+
+        self._run_background(
+            f"Loading {path.name}",
+            load_task,
+            lambda result: self._flim_traces_ready(path, result),
+            error_title="Could not load derived FLIM trace CSV",
+        )
+
+    def _flim_traces_ready(self, path: Path, result) -> None:
+        try:
+            traces, metadata = result
+        except Exception as exc:
+            self._show_error("Could not load derived FLIM trace CSV", exc)
+            return
+
+        self.trace_dataframe = traces
+        self.image_metadata = metadata
+        self._clear_repeat_analysis_results()
+        self.current_plot_column = None
+        self._set_first_available_metric(FLIM_SIGNAL_COLUMNS)
+        self._plot_traces(show_message=False)
+        available = ", ".join(metadata["available_signal_columns"])
+        self.status_label.setText(
+            f"Loaded derived FLIM traces from {path.name}: "
+            f"{metadata['n_rois']} ROI(s), {metadata['n_rows']} row(s). "
+            f"Available signals: {available}."
+        )
 
     def _load_path(self, path: Path) -> None:
         lazy = self.lazy_tiff_folders.isChecked()
@@ -467,6 +556,8 @@ class CalciumFlimDock(QWidget):
             return
 
         self._ensure_roi_layer()
+        if self.replace_existing_rois.isChecked():
+            self._clear_roi_layer_data()
         for rectangle in rectangles:
             self.roi_layer.add(rectangle, shape_type="rectangle")
         self._update_roi_labels()
@@ -474,6 +565,50 @@ class CalciumFlimDock(QWidget):
         self.status_label.setText(
             f"Experimental: created {len(rectangles)} rectangular ROI(s) from the threshold mask."
         )
+
+    def _create_manual_rois(self) -> None:
+        if self.image_stack is None:
+            self._show_message("Load an image stack before creating manual ROIs.")
+            return
+
+        try:
+            rectangles = centered_rectangle_rois(
+                self.image_stack.shape[1:],
+                n_rois=self.component_roi_count.value(),
+                width_px=self.manual_roi_width.value(),
+                height_px=self.manual_roi_height.value(),
+            )
+        except Exception as exc:
+            self._show_error("Could not create manual ROIs", exc)
+            return
+
+        self._ensure_roi_layer()
+        if self.replace_existing_rois.isChecked():
+            self._clear_roi_layer_data()
+        for rectangle in rectangles:
+            self.roi_layer.add(rectangle, shape_type="rectangle")
+        self._update_roi_labels()
+        self.viewer.layers.selection.active = self.roi_layer
+        self.status_label.setText(
+            f"Created {len(rectangles)} movable ROI(s). Drag or resize them in the ROIs layer."
+        )
+
+    def _clear_rois(self) -> None:
+        self._ensure_roi_layer()
+        self._clear_roi_layer_data()
+        self._update_roi_labels()
+        self.trace_dataframe = None
+        self._clear_repeat_analysis_results()
+        self.current_plot_column = None
+        self._clear_plot("No ROI traces extracted.")
+        self.viewer.layers.selection.active = self.roi_layer
+        self.status_label.setText("Cleared all ROIs.")
+
+    def _clear_roi_layer_data(self) -> None:
+        if not self._layer_is_present(self.roi_layer):
+            return
+
+        self.roi_layer.data = []
 
     def _get_current_projection(self, *, show_message: bool) -> np.ndarray | None:
         if self.image_stack is None:
@@ -546,17 +681,27 @@ class CalciumFlimDock(QWidget):
             self._hide_roi_labels()
             return
 
-        label_positions, labels = roi_label_data(self.roi_layer.data)
-        if len(labels) == 0:
+        labels = roi_label_strings(self.roi_layer.data)
+        if not labels:
+            self._clear_roi_shape_text()
             self._hide_roi_labels()
             return
 
-        features = {"roi_label": labels}
         text_style = {
             "string": "{roi_label}",
-            "size": 14,
-            "color": "white",
+            "size": 18,
+            "color": "cyan",
         }
+        if self._set_roi_shape_text(labels, text_style):
+            self._hide_roi_labels()
+            return
+
+        label_positions, point_labels = roi_label_data(self.roi_layer.data)
+        if len(point_labels) == 0:
+            self._hide_roi_labels()
+            return
+
+        features = {"roi_label": point_labels}
 
         if not self._layer_is_present(self.roi_label_layer):
             self.roi_label_layer = self.viewer.add_points(
@@ -575,6 +720,41 @@ class CalciumFlimDock(QWidget):
             self.roi_label_layer.features = features
             self.roi_label_layer.text = text_style
             self.roi_label_layer.visible = True
+
+    def _set_roi_shape_text(self, labels: list[str], text_style: dict) -> bool:
+        if not self._layer_is_present(self.roi_layer):
+            return False
+
+        features = {"roi_label": labels}
+        try:
+            self.roi_layer.features = features
+        except Exception:
+            try:
+                self.roi_layer.properties = features
+            except Exception:
+                return False
+
+        try:
+            self.roi_layer.text = text_style
+        except Exception:
+            return False
+
+        refresh = getattr(self.roi_layer, "refresh", None)
+        if callable(refresh):
+            refresh()
+        return True
+
+    def _clear_roi_shape_text(self) -> None:
+        if not self._layer_is_present(self.roi_layer):
+            return
+
+        try:
+            self.roi_layer.features = {"roi_label": []}
+        except Exception:
+            try:
+                self.roi_layer.properties = {"roi_label": []}
+            except Exception:
+                pass
 
     def _hide_roi_labels(self) -> None:
         if not self._layer_is_present(self.roi_label_layer):
@@ -760,7 +940,7 @@ class CalciumFlimDock(QWidget):
         if self.trace_dataframe is None or self.trace_dataframe.empty:
             self.current_plot_column = None
             self._clear_plot("No ROI traces extracted.")
-            self._set_or_show_message("Extract ROI traces before plotting.", show_message)
+            self._set_or_show_message("Extract ROI traces or load a derived FLIM trace CSV before plotting.", show_message)
             return
 
         y_column = self.plot_metric.currentData()
@@ -813,7 +993,7 @@ class CalciumFlimDock(QWidget):
 
     def _export_traces(self) -> None:
         if self.trace_dataframe is None or self.trace_dataframe.empty:
-            self._show_message("Extract ROI traces before exporting.")
+            self._show_message("Extract ROI traces or load a derived FLIM trace CSV before exporting.")
             return
 
         path, _ = QFileDialog.getSaveFileName(
@@ -900,7 +1080,7 @@ class CalciumFlimDock(QWidget):
 
     def _selected_analysis_signal(self) -> str | None:
         if self.trace_dataframe is None or self.trace_dataframe.empty:
-            self._show_message("Extract ROI traces before running repeat or beat-rate analysis.")
+            self._show_message("Extract ROI traces or load a derived FLIM trace CSV before running repeat or beat-rate analysis.")
             return None
 
         signal_column = self.analysis_signal.currentData()
@@ -908,6 +1088,20 @@ class CalciumFlimDock(QWidget):
             self._show_message(f"Selected signal column is missing: {signal_column}")
             return None
         return str(signal_column)
+
+    def _set_first_available_metric(self, preferred_columns) -> None:
+        if self.trace_dataframe is None:
+            return
+
+        preferred_columns = list(preferred_columns)
+        for combo_box in (self.plot_metric, self.analysis_signal):
+            for column in preferred_columns:
+                if column not in self.trace_dataframe.columns:
+                    continue
+                index = combo_box.findData(column)
+                if index >= 0:
+                    combo_box.setCurrentIndex(index)
+                    break
 
     def _clear_repeat_analysis_results(self) -> None:
         self.repeat_dataframe = None

@@ -7,26 +7,33 @@ from collections.abc import Iterable
 import numpy as np
 
 
+def roi_label_strings(rois: Iterable, *, prefix: str = "ROI ") -> list[str]:
+    """Return display labels for ROIs in extraction order."""
+    return [f"{prefix}{roi_index}" for roi_index, _roi in enumerate(list(rois), start=1)]
+
+
 def roi_label_data(rois: Iterable, *, prefix: str = "ROI ") -> tuple[np.ndarray, list[str]]:
     """Return label positions and display strings for ROI definitions.
 
     Labels are ordered exactly like the ROI sequence, matching the IDs assigned
     during trace extraction.
     """
+    roi_list = list(rois)
     positions: list[np.ndarray] = []
-    labels: list[str] = []
+    display_labels = roi_label_strings(roi_list, prefix=prefix)
+    visible_labels: list[str] = []
 
-    for roi_index, roi in enumerate(rois, start=1):
+    for label, roi in zip(display_labels, roi_list, strict=True):
         position = roi_label_position(roi)
         if position is None:
             continue
         positions.append(position)
-        labels.append(f"{prefix}{roi_index}")
+        visible_labels.append(label)
 
     if not positions:
         return np.empty((0, 2), dtype=float), []
 
-    return np.vstack(positions).astype(float), labels
+    return np.vstack(positions).astype(float), visible_labels
 
 
 def roi_label_position(roi) -> np.ndarray | None:

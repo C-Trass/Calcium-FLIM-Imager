@@ -55,6 +55,7 @@ performance = [
 
 [project.scripts]
 calcium-flim-imager = "calcium_flim_imager.app:main"
+calcium-flim-process-ptu = "calcium_flim_imager.flim.ptu_processing:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
